@@ -5,6 +5,16 @@ const canvas = document.createElement("canvas");
 const context = canvas.getContext("2d", { willReadFrequently: true });
 let busy = false, stream, outputURL, outputFile;
 let thumbnails = Promise.resolve();
+let compatibleEngine;
+const stages = {
+  download: ["下载拼接引擎", "正在下载拼接引擎…"],
+  mirror: ["下载备用引擎", "本站下载失败，正在从备用地址加载…"],
+  initialize: ["初始化拼接引擎", "正在初始化拼接引擎…"],
+  retry: ["补找未对齐照片的特征", "正在补找未对齐照片的特征…"],
+  detect: ["提取特征", 12, 23],
+  match: ["对齐照片", 35, 40],
+  blend: ["融合全景", 75, 24],
+};
 
 function message(text, error = false) {
   $("status").textContent = text;
@@ -21,7 +31,7 @@ function showError(text, stage, error) {
   const reason = String(error?.message || error || "浏览器未提供更多信息")
     .replace(/(?:blob:)?(?:https?|file):\/\/[^\s)]+/gi, "[地址已省略]")
     .slice(0, 600);
-  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}`;
+  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}\n网页版本：4`;
   $("copy-status").textContent = "";
   $("error-details").hidden = false;
 }
@@ -173,8 +183,8 @@ $("open-camera").addEventListener("click", async () => {
 $("close-camera").addEventListener("click", closeCamera);
 window.addEventListener("pagehide", closeCamera);
 
-function draw(image, width, height) {
-  const scale = Math.min(1, 1440 / Math.max(width, height));
+function draw(image, width, height, longSide = 1440) {
+  const scale = Math.min(1, longSide / Math.max(width, height));
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   context.imageSmoothingQuality = "high";
@@ -200,24 +210,34 @@ $("take").addEventListener("click", async () => {
   finally { controls(); }
 });
 
+function reportStage(phase, done, total) {
+  const [label, start, span] = stages[phase];
+  if (span) {
+    $("progress").value = start + span * done / total;
+    message(`${label} ${done}/${total}`);
+  } else message(start);
+  return label;
+}
+
 function runWorker(images) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker("worker.js?v=3");
-    let stage = "加载拼接模块";
-    const timer = setTimeout(() => fail(new Error("等待拼接引擎启动超过 45 秒。")), 45000);
+    let worker, stage = "打开后台拼接", submitted = false;
+    try { worker = new Worker("./worker.js?v=4"); }
+    catch (error) {
+      reject(Object.assign(new Error(`worker.js：${error.message}`), { stage, startup: true }));
+      return;
+    }
+    const timer = setTimeout(() => fail(new Error("后台拼接引擎启动超时。")), 48000);
     function finish() {
       clearTimeout(timer);
       worker.terminate();
     }
     function fail(error) {
       finish();
-      const hint = stage === "下载拼接引擎"
-        ? "拼接引擎下载失败。请检查网络后再点「开始拼接」。"
-        : "拼接引擎执行失败。请展开错误详情查看原因。";
-      reject(Object.assign(error, { stage, hint }));
+      reject(Object.assign(error, { stage, startup: !submitted }));
     }
     worker.onerror = event => {
-      const error = new Error(event.message || "浏览器未提供拼接模块的错误信息。");
+      const error = new Error(`worker.js：${event.message || "浏览器未能加载或运行后台拼接。"}`);
       fail(error);
     };
     worker.onmessageerror = () => fail(new Error("浏览器未能读取拼接模块返回的数据。"));
@@ -226,40 +246,64 @@ function runWorker(images) {
         if (data.error) {
           const error = new Error(data.error.message);
           error.name = data.error.name;
-          if (stage === "下载拼接引擎" || stage === "初始化拼接引擎") return fail(error);
-          finish();
-          reject(Object.assign(error, { stage }));
+          fail(error);
         } else {
           finish();
           resolve(data.result);
         }
-      } else if (data.stage === "download") {
-        stage = "下载拼接引擎";
-        message("正在下载拼接引擎，首次使用可能稍慢…");
-      } else if (data.stage === "initialize") {
-        stage = "初始化拼接引擎";
-        message("正在初始化拼接引擎…");
       } else if (data.stage === "ready") {
         clearTimeout(timer);
         stage = "传入照片";
         message("正在传入照片…");
-        try { worker.postMessage(images, images.map(image => image.data.buffer)); }
+        try {
+          worker.postMessage(images, images.map(image => image.data.buffer));
+          submitted = true;
+        }
         catch (error) { fail(error); }
       } else {
-        if (data.stage === "retry") {
-          stage = "补找未对齐照片的特征";
-          message("正在补找未对齐照片的特征…");
-          return;
-        }
-        const label = { detect: "提取特征", match: "对齐照片", blend: "融合全景" }[data.stage];
-        stage = label;
-        const start = { detect: 12, match: 35, blend: 75 }[data.stage];
-        const span = { detect: 23, match: 40, blend: 24 }[data.stage];
-        $("progress").value = start + span * data.done / data.total;
-        message(`${label} ${data.done}/${data.total}`);
+        stage = reportStage(data.stage, data.done, data.total);
       }
     };
   });
+}
+
+function loadScript(path) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = path;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(`${path.split("?")[0]} 加载失败。`));
+    document.head.append(script);
+  });
+}
+
+async function runPanorama(images) {
+  try { return { result: await runWorker(images), compatible: false }; }
+  catch (error) {
+    if (!error.startup) throw error;
+    const backgroundError = error;
+    let stage = "兼容模式";
+    message("后台拼接未能启动，正在切换兼容模式…");
+    const report = (phase, done, total) => { stage = reportStage(phase, done, total); };
+    try {
+      if (!compatibleEngine) {
+        const { engine } = await loadPanoramaEngine(async () => {
+          await loadScript("./vendor/opencv.js?v=3");
+          if (!globalThis.stitchPanorama) await loadScript("./stitch.js?v=4");
+        }, report);
+        compatibleEngine = engine;
+      }
+      const pause = () => new Promise(resolve => setTimeout(resolve, 0));
+      await pause();
+      return { result: await stitchPanorama(compatibleEngine, images, report, pause), compatible: true };
+    } catch (error) {
+      if (error.message?.startsWith("找不到能对齐的照片")) throw Object.assign(error, { stage });
+      throw Object.assign(new Error(`${error.message} 后台：${backgroundError.stage} · ${backgroundError.message}`), {
+        stage: `兼容模式 / ${stage}`,
+        hint: "兼容模式也未能完成。请展开错误详情查看原因。",
+      });
+    }
+  }
 }
 
 $("stitch").addEventListener("click", async () => {
@@ -288,7 +332,7 @@ $("stitch").addEventListener("click", async () => {
           : `第 ${images.length + 1} 张照片无法读取。请重新选择这张图，或试试 JPG。`;
         throw Object.assign(error, { hint });
       }
-      draw(image, image.naturalWidth, image.naturalHeight);
+      draw(image, image.naturalWidth, image.naturalHeight, photos.length >= 6 ? 1120 : 1440);
       const { width, height, data } = context.getImageData(0, 0, canvas.width, canvas.height);
       images.push({ width, height, data });
       image.removeAttribute("src");
@@ -296,7 +340,8 @@ $("stitch").addEventListener("click", async () => {
     }
     message("正在加载拼接模块…");
     stage = "启动拼接";
-    const { width, height, data, used, skipped } = await runWorker(images);
+    const { result, compatible } = await runPanorama(images);
+    const { width, height, data, used, skipped } = result;
     stage = "导出 JPG";
     canvas.width = width;
     canvas.height = height;
@@ -311,11 +356,12 @@ $("stitch").addEventListener("click", async () => {
     $("download").download = outputFile.name;
     $("share").hidden = !navigator.canShare?.({ files: [outputFile] });
     $("dimensions").textContent = `${width} × ${height}`;
-    $("used").textContent = skipped.length
+    const summary = skipped.length
       ? `已拼入 ${used.length}/${photos.length} 张。` +
         skipped.map(({ index, reason }) => `第 ${index + 1} 张：${reason}。`).join("") +
         "可以在漏掉的照片与上一张之间补拍一张。"
       : `已拼入全部 ${used.length} 张照片。`;
+    $("used").textContent = compatible ? `${summary} 本次使用兼容模式。` : summary;
     $("result").hidden = false;
     $("result-title").focus();
     message("");

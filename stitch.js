@@ -186,7 +186,7 @@ function cropBorders(data, confidence, width, height) {
   return { width: w, height: h, data: cropped };
 }
 
-function blend(cv, images, poses, report) {
+async function blend(cv, images, poses, report, pause) {
   const bounds = extent([...poses].flatMap(([index, pose]) => corners(pose, images[index])));
   const spanX = bounds[2] - bounds[0], spanY = bounds[3] - bounds[1];
   const scale = Math.min(1, 3600 / Math.max(spanX, spanY), Math.sqrt(3600000 / (spanX * spanY)));
@@ -238,11 +238,12 @@ function blend(cv, images, poses, report) {
       }
     } finally { source.delete(); warped.delete(); transform.delete(); }
     report("blend", ++done, poses.size);
+    if (pause) await pause();
   }
   return { ...cropBorders(output, confidence, width, height), used: [...poses.keys()] };
 }
 
-function matchImages(cv, images, detector, report, connected) {
+async function matchImages(cv, images, detector, report, pause, connected) {
   const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
   const clahe = new cv.CLAHE(2, new cv.Size(8, 8)), empty = new cv.Mat();
   const features = [], edges = [];
@@ -250,6 +251,7 @@ function matchImages(cv, images, detector, report, connected) {
     for (const image of images) {
       features.push(featureSet(cv, image, detector, clahe, empty));
       report("detect", features.length, images.length);
+      if (pause) await pause();
     }
     let done = 0;
     for (let i = 0; i < images.length; i++) {
@@ -259,6 +261,7 @@ function matchImages(cv, images, detector, report, connected) {
         if (!edge && connected) edge = matchPair(cv, matcher, features, images, j, i, true);
         if (edge) edges.push(edge);
         report("match", ++done, images.length * (images.length - 1) / 2);
+        if (pause) await pause();
       }
     }
     return edges;
@@ -268,13 +271,13 @@ function matchImages(cv, images, detector, report, connected) {
   }
 }
 
-function stitchPanorama(cv, images, report = () => {}) {
-  const edges = matchImages(cv, images, new cv.ORB(2600), report);
+async function stitchPanorama(cv, images, report = () => {}, pause) {
+  const edges = await matchImages(cv, images, new cv.ORB(2600), report, pause);
   let poses = align(images, edges);
   if (poses.size < images.length) {
     // ORB 漏匹配时，用另一种特征补搜缺少的相邻画面。
     report("retry", 0, 1);
-    const more = matchImages(cv, images, new cv.AKAZE(), () => {}, poses);
+    const more = await matchImages(cv, images, new cv.AKAZE(), () => {}, pause, poses);
     edges.push(...more);
     const retry = align(images, edges);
     if (retry.size > poses.size) poses = retry;
@@ -289,7 +292,7 @@ function stitchPanorama(cv, images, report = () => {}) {
       : neighbors.length ? "和已拼入的画面接不上" : "重叠区域里找不到足够可靠的对应点";
     return [{ index, reason }];
   });
-  return { ...blend(cv, images, chooseView(cv, images, poses), report), skipped };
+  return { ...await blend(cv, images, chooseView(cv, images, poses), report, pause), skipped };
 }
 
 globalThis.stitchPanorama = stitchPanorama;
