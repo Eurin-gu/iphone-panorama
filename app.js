@@ -202,21 +202,49 @@ $("take").addEventListener("click", async () => {
 
 function runWorker(images) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker("worker.js?v=2");
+    const worker = new Worker("worker.js?v=3");
     let stage = "加载拼接模块";
-    worker.onerror = event => {
+    const timer = setTimeout(() => fail(new Error("等待拼接引擎启动超过 45 秒。")), 45000);
+    function finish() {
+      clearTimeout(timer);
       worker.terminate();
+    }
+    function fail(error) {
+      finish();
+      const hint = stage === "下载拼接引擎"
+        ? "拼接引擎下载失败。请检查网络后再点「开始拼接」。"
+        : "拼接引擎执行失败。请展开错误详情查看原因。";
+      reject(Object.assign(error, { stage, hint }));
+    }
+    worker.onerror = event => {
       const error = new Error(event.message || "浏览器未提供拼接模块的错误信息。");
-      reject(Object.assign(error, { stage, hint: "拼接模块执行失败，请刷新页面后重试。" }));
+      fail(error);
     };
+    worker.onmessageerror = () => fail(new Error("浏览器未能读取拼接模块返回的数据。"));
     worker.onmessage = ({ data }) => {
       if (data.result || data.error) {
-        worker.terminate();
         if (data.error) {
           const error = new Error(data.error.message);
-          reject(Object.assign(error, { name: data.error.name, stage }));
+          error.name = data.error.name;
+          if (stage === "下载拼接引擎" || stage === "初始化拼接引擎") return fail(error);
+          finish();
+          reject(Object.assign(error, { stage }));
+        } else {
+          finish();
+          resolve(data.result);
         }
-        else resolve(data.result);
+      } else if (data.stage === "download") {
+        stage = "下载拼接引擎";
+        message("正在下载拼接引擎，首次使用可能稍慢…");
+      } else if (data.stage === "initialize") {
+        stage = "初始化拼接引擎";
+        message("正在初始化拼接引擎…");
+      } else if (data.stage === "ready") {
+        clearTimeout(timer);
+        stage = "传入照片";
+        message("正在传入照片…");
+        try { worker.postMessage(images, images.map(image => image.data.buffer)); }
+        catch (error) { fail(error); }
       } else {
         if (data.stage === "retry") {
           stage = "补找未对齐照片的特征";
@@ -231,7 +259,6 @@ function runWorker(images) {
         message(`${label} ${data.done}/${data.total}`);
       }
     };
-    worker.postMessage(images, images.map(image => image.data.buffer));
   });
 }
 
@@ -262,13 +289,14 @@ $("stitch").addEventListener("click", async () => {
         throw Object.assign(error, { hint });
       }
       draw(image, image.naturalWidth, image.naturalHeight);
-      images.push(context.getImageData(0, 0, canvas.width, canvas.height));
+      const { width, height, data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      images.push({ width, height, data });
       image.removeAttribute("src");
       progress.value = 12 * images.length / photos.length;
     }
-    message("正在启动拼接模块…");
+    message("正在加载拼接模块…");
     stage = "启动拼接";
-    const { width, height, data, used } = await runWorker(images);
+    const { width, height, data, used, skipped } = await runWorker(images);
     stage = "导出 JPG";
     canvas.width = width;
     canvas.height = height;
@@ -283,9 +311,10 @@ $("stitch").addEventListener("click", async () => {
     $("download").download = outputFile.name;
     $("share").hidden = !navigator.canShare?.({ files: [outputFile] });
     $("dimensions").textContent = `${width} × ${height}`;
-    const skipped = photos.map((_, i) => i).filter(i => !used.includes(i));
     $("used").textContent = skipped.length
-      ? `已拼入 ${used.length}/${photos.length} 张。第 ${skipped.map(i => i + 1).join("、")} 张未能对齐。`
+      ? `已拼入 ${used.length}/${photos.length} 张。` +
+        skipped.map(({ index, reason }) => `第 ${index + 1} 张：${reason}。`).join("") +
+        "可以在漏掉的照片与上一张之间补拍一张。"
       : `已拼入全部 ${used.length} 张照片。`;
     $("result").hidden = false;
     $("result-title").focus();

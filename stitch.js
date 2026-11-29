@@ -42,9 +42,11 @@ function featureSet(cv, image, orb, clahe, empty) {
   }
 }
 
-function matchPair(cv, matcher, features, images, i, j) {
+function matchPair(cv, matcher, features, images, i, j, retry) {
   const a = features[i], b = features[j];
-  if (Math.min(a.descriptors.rows, b.descriptors.rows) < 12) return;
+  const minimum = retry ? 10 : 12;
+  const ratio = retry ? 0.85 : 0.80;
+  if (Math.min(a.descriptors.rows, b.descriptors.rows) < minimum) return;
   const pairs = new cv.DMatchVectorVector(), good = new Map();
   try {
     matcher.knnMatch(a.descriptors, b.descriptors, pairs, 2);
@@ -52,7 +54,7 @@ function matchPair(cv, matcher, features, images, i, j) {
       const pair = pairs.get(k);
       if (pair.size() === 2) {
         const m = pair.get(0), n = pair.get(1);
-        if (m.distance < 0.80 * n.distance && (!good.has(m.trainIdx) || m.distance < good.get(m.trainIdx).distance)) {
+        if (m.distance < ratio * n.distance && (!good.has(m.trainIdx) || m.distance < good.get(m.trainIdx).distance)) {
           good.set(m.trainIdx, m);
         }
       }
@@ -60,7 +62,7 @@ function matchPair(cv, matcher, features, images, i, j) {
     }
   } finally { pairs.delete(); }
   const matches = [...good.values()];
-  if (matches.length < 12) return;
+  if (matches.length < minimum) return;
   const p = matches.map(m => a.coordinates[m.queryIdx]);
   const q = matches.map(m => b.coordinates[m.trainIdx]);
   const from = cv.matFromArray(p.length, 1, cv.CV_32FC2, p.flat());
@@ -71,12 +73,15 @@ function matchPair(cv, matcher, features, images, i, j) {
   try {
     const inliers = Array.from(mask.data);
     const count = inliers.filter(Boolean).length;
-    if (map.empty() || count < 12 || count / matches.length < 0.25) return;
+    // 重叠区小的时候，无关点占比更高。允许比例低一点，但要有更多内点支撑。
+    const fraction = count / matches.length;
+    const supported = fraction >= 0.25 || (count >= 20 && fraction >= (retry ? 0.16 : 0.18));
+    if (map.empty() || count < minimum || !supported) return;
     const spread = (points, image) => {
       const [l, t, r, b] = extent(points.filter((_, k) => inliers[k]));
       return (r - l) * (b - t) / (image.width * image.height);
     };
-    if (Math.min(spread(p, images[i]), spread(q, images[j])) < 0.025) return;
+    if (Math.min(spread(p, images[i]), spread(q, images[j])) < (retry ? 0.015 : 0.025)) return;
     if (!cv.invert(map, inverse, cv.DECOMP_LU)) return;
     const forward = Array.from(map.data64F), backward = Array.from(inverse.data64F);
     if (!corners(forward, images[i]) || !corners(backward, images[j])) return;
@@ -98,19 +103,24 @@ function align(images, edges) {
     return { i, count: distance.size, cost: [...distance.values()].reduce((a, b) => a + b, 0) };
   });
   groups.sort((a, b) => b.count - a.count || a.cost - b.cost);
-  const poses = new Map([[groups[0].i, identity]]);
-  const sorted = [...edges].sort((a, b) => b.score - a.score);
-  while (poses.size < groups[0].count) {
-    const edge = sorted.find(({ i, j }) => poses.has(i) !== poses.has(j) &&
-      (poses.has(i) || poses.has(j)));
-    if (!edge) break;
-    const from = poses.has(edge.i) ? edge.j : edge.i;
-    const to = from === edge.j ? edge.i : edge.j;
-    const pose = multiply(poses.get(to), from === edge.j ? edge.backward : edge.forward);
-    if (corners(pose, images[from])) poses.set(from, pose);
-    else sorted.splice(sorted.indexOf(edge), 1);
+  let best = new Map();
+  for (const { i, count } of groups) {
+    if (count <= best.size) break;
+    const poses = new Map([[i, identity]]);
+    const sorted = [...edges].sort((a, b) => b.score - a.score);
+    while (poses.size < count) {
+      const edge = sorted.find(({ i, j }) => poses.has(i) !== poses.has(j));
+      if (!edge) break;
+      const from = poses.has(edge.i) ? edge.j : edge.i;
+      const to = from === edge.j ? edge.i : edge.j;
+      const pose = multiply(poses.get(to), from === edge.j ? edge.backward : edge.forward);
+      if (corners(pose, images[from])) poses.set(from, pose);
+      else sorted.splice(sorted.indexOf(edge), 1);
+    }
+    if (poses.size > best.size) best = poses;
+    if (poses.size === groups[0].count) break;
   }
-  return poses;
+  return best;
 }
 
 function chooseView(cv, images, poses) {
@@ -232,7 +242,7 @@ function blend(cv, images, poses, report) {
   return { ...cropBorders(output, confidence, width, height), used: [...poses.keys()] };
 }
 
-function matchImages(cv, images, detector, report) {
+function matchImages(cv, images, detector, report, connected) {
   const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
   const clahe = new cv.CLAHE(2, new cv.Size(8, 8)), empty = new cv.Mat();
   const features = [], edges = [];
@@ -244,7 +254,9 @@ function matchImages(cv, images, detector, report) {
     let done = 0;
     for (let i = 0; i < images.length; i++) {
       for (let j = i + 1; j < images.length; j++) {
-        const edge = matchPair(cv, matcher, features, images, i, j);
+        if (connected?.has(i) && connected.has(j)) continue;
+        let edge = matchPair(cv, matcher, features, images, i, j, !!connected);
+        if (!edge && connected) edge = matchPair(cv, matcher, features, images, j, i, true);
         if (edge) edges.push(edge);
         report("match", ++done, images.length * (images.length - 1) / 2);
       }
@@ -262,12 +274,22 @@ function stitchPanorama(cv, images, report = () => {}) {
   if (poses.size < images.length) {
     // ORB 漏匹配时，用另一种特征补搜缺少的相邻画面。
     report("retry", 0, 1);
-    const more = matchImages(cv, images, new cv.AKAZE(), () => {});
-    const retry = align(images, [...edges, ...more]);
+    const more = matchImages(cv, images, new cv.AKAZE(), () => {}, poses);
+    edges.push(...more);
+    const retry = align(images, edges);
     if (retry.size > poses.size) poses = retry;
   }
   if (poses.size < 2) throw new Error("找不到能对齐的照片。请选同一场景、重叠约三到五成的画面。");
-  return blend(cv, images, chooseView(cv, images, poses), report);
+  const skipped = images.flatMap((_, index) => {
+    if (poses.has(index)) return [];
+    const neighbors = edges.filter(({ i, j }) => i === index || j === index)
+      .map(({ i, j }) => i === index ? j : i);
+    const reason = neighbors.some(i => poses.has(i))
+      ? "接入后画面拉伸过大"
+      : neighbors.length ? "和已拼入的画面接不上" : "重叠区域里找不到足够可靠的对应点";
+    return [{ index, reason }];
+  });
+  return { ...blend(cv, images, chooseView(cv, images, poses), report), skipped };
 }
 
 globalThis.stitchPanorama = stitchPanorama;
