@@ -2,7 +2,7 @@ const sweepLimit = 12;
 let currentSweep;
 
 function sweepWorker(onProgress) {
-  const worker = new Worker("./sweep-worker.js?v=6");
+  const worker = new Worker("./sweep-worker.js?v=7");
   let pending;
   function answer(error, data) {
     if (!pending) return;
@@ -32,7 +32,7 @@ function sweepWorker(onProgress) {
     else answer(null, data.frame || data.result);
   };
   return {
-    ready: wait(48000),
+    ready: wait(1800),
     frame: (image, finish) => send({ image, finish }, [image.data.buffer], 10000),
     finish: frames => send({ frames }, frames.map(frame => frame.data.buffer), 60000),
     stop() {
@@ -42,22 +42,14 @@ function sweepWorker(onProgress) {
   };
 }
 
-async function compatibilitySweep(report) {
-  const { engine } = await loadCompatibleEngine(report);
-  if (!globalThis.CameraSweep) await loadScript("./sweep.js?v=6");
-  const sweep = new CameraSweep(engine);
-  let released = false;
-  function release() {
-    if (!released) sweep.release();
-    released = true;
-  }
+function compatibilitySweep(report) {
+  const sweep = new CameraSweep();
   return {
     frame: (image, finish) => sweep.frame(image, finish),
     finish(frames) {
-      release();
-      return finishCameraSweep(engine, frames, report, () => new Promise(resolve => setTimeout(resolve, 0)));
+      return finishCameraSweep(frames, report, () => new Promise(resolve => setTimeout(resolve, 0)));
     },
-    stop: release,
+    stop() {},
   };
 }
 
@@ -230,7 +222,7 @@ $("start-sweep").addEventListener("click", async () => {
       if (session !== currentSweep) return;
       session.bridge?.stop();
       $("sweep-hint").textContent = "正在启动兼容模式，请先稳住手机。";
-      session.bridge = await compatibilitySweep(progress);
+      session.bridge = compatibilitySweep(progress);
     }
     if (session !== currentSweep) {
       session.bridge.stop();

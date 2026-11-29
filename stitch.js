@@ -282,6 +282,45 @@ function findSeam(output, pixels, coverage, width, height, gain) {
   return { path, widths, step, direction, vertical };
 }
 
+function mergeLayer(output, confidence, pixels, width, height, hasPrior) {
+  const ratios = [];
+  for (let p = 0; p < confidence.length; p += 53) {
+    const k = p * 4;
+    if (confidence[p] < 100 || pixels[k + 3] < 100) continue;
+    const a = output[k] + output[k + 1] + output[k + 2];
+    const b = pixels[k] + pixels[k + 1] + pixels[k + 2];
+    if (Math.min(a, b) > 90 && Math.max(a, b) < 700) ratios.push(a / b);
+  }
+  ratios.sort((a, b) => a - b);
+  const gain = ratios.length >= 20 ? Math.min(1.5, Math.max(0.67, ratios[ratios.length >> 1])) : 1;
+  const seam = hasPrior ? findSeam(output, pixels, confidence, width, height, gain) : null;
+  for (let p = 0; p < confidence.length; p++) {
+    const k = p * 4, weight = pixels[k + 3], prior = confidence[p];
+    if (weight === 0) continue;
+    let mix = 1;
+    if (prior) {
+      if (!seam) continue;
+      const x = p % width, y = Math.floor(p / width);
+      const line = (seam.vertical ? y : x) / seam.step;
+      const index = Math.floor(line), next = Math.min(index + 1, seam.path.length - 1);
+      const fraction = line - index;
+      const center = seam.path[index] + fraction * (seam.path[next] - seam.path[index]);
+      const feather = seam.widths[index] + fraction * (seam.widths[next] - seam.widths[index]);
+      const across = seam.vertical ? x : y;
+      const t = Math.max(0, Math.min(1, 0.5 + (across - center) * seam.direction / (2 * feather)));
+      mix = t * t * (3 - 2 * t);
+    }
+    const r = Math.min(255, pixels[k] * gain);
+    const g = Math.min(255, pixels[k + 1] * gain);
+    const b = Math.min(255, pixels[k + 2] * gain);
+    output[k] += (r - output[k]) * mix;
+    output[k + 1] += (g - output[k + 1]) * mix;
+    output[k + 2] += (b - output[k + 2]) * mix;
+    output[k + 3] = 255;
+    confidence[p] = Math.round(prior + (weight - prior) * mix);
+  }
+}
+
 async function blend(cv, images, poses, report, pause) {
   const bounds = extent([...poses].flatMap(([index, pose]) => corners(pose, images[index])));
   const spanX = bounds[2] - bounds[0], spanY = bounds[3] - bounds[1];
@@ -308,42 +347,7 @@ async function blend(cv, images, poses, report, pause) {
       cv.warpPerspective(source, warped, transform, new cv.Size(width, height),
         cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
       const pixels = warped.data;
-      const ratios = [];
-      for (let p = 0; p < confidence.length; p += 53) {
-        const k = p * 4;
-        if (confidence[p] < 100 || pixels[k + 3] < 100) continue;
-        const a = output[k] + output[k + 1] + output[k + 2];
-        const b = pixels[k] + pixels[k + 1] + pixels[k + 2];
-        if (Math.min(a, b) > 90 && Math.max(a, b) < 700) ratios.push(a / b);
-      }
-      ratios.sort((a, b) => a - b);
-      const gain = ratios.length >= 20 ? Math.min(1.5, Math.max(0.67, ratios[ratios.length >> 1])) : 1;
-      const seam = done ? findSeam(output, pixels, confidence, width, height, gain) : null;
-      for (let p = 0; p < confidence.length; p++) {
-        const k = p * 4, weight = pixels[k + 3], prior = confidence[p];
-        if (weight === 0) continue;
-        let mix = 1;
-        if (prior) {
-          if (!seam) continue;
-          const x = p % width, y = Math.floor(p / width);
-          const line = (seam.vertical ? y : x) / seam.step;
-          const index = Math.floor(line), next = Math.min(index + 1, seam.path.length - 1);
-          const fraction = line - index;
-          const center = seam.path[index] + fraction * (seam.path[next] - seam.path[index]);
-          const feather = seam.widths[index] + fraction * (seam.widths[next] - seam.widths[index]);
-          const across = seam.vertical ? x : y;
-          const t = Math.max(0, Math.min(1, 0.5 + (across - center) * seam.direction / (2 * feather)));
-          mix = t * t * (3 - 2 * t);
-        }
-        const r = Math.min(255, pixels[k] * gain);
-        const g = Math.min(255, pixels[k + 1] * gain);
-        const b = Math.min(255, pixels[k + 2] * gain);
-        output[k] += (r - output[k]) * mix;
-        output[k + 1] += (g - output[k + 1]) * mix;
-        output[k + 2] += (b - output[k + 2]) * mix;
-        output[k + 3] = 255;
-        confidence[p] = Math.round(prior + (weight - prior) * mix);
-      }
+      mergeLayer(output, confidence, pixels, width, height, done > 0);
     } finally { source.delete(); warped.delete(); transform.delete(); }
     report("blend", ++done, poses.size);
     if (pause) await pause();
