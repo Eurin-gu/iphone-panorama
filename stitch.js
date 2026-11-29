@@ -186,6 +186,102 @@ function cropBorders(data, confidence, width, height) {
   return { width: w, height: h, data: cropped };
 }
 
+function colorGap(a, b, offset, gain) {
+  return (Math.abs(a[offset] - Math.min(255, b[offset] * gain)) +
+          Math.abs(a[offset + 1] - Math.min(255, b[offset + 1] * gain)) +
+          Math.abs(a[offset + 2] - Math.min(255, b[offset + 2] * gain))) / 3;
+}
+
+function findSeam(output, pixels, coverage, width, height, gain) {
+  // 缩小后找接缝，只在最后融合时按原尺寸处理像素。
+  const step = Math.max(4, Math.ceil(Math.max(width, height) / 320));
+  const cols = Math.ceil(width / step), rows = Math.ceil(height / step);
+  const cost = new Float32Array(cols * rows).fill(-1);
+  const gaps = new Float32Array(cols * rows);
+  const half = Math.max(1, Math.floor(step / 2));
+  const edgeOffsets = [[half, 0], [0, half]];
+  let overlap = 0, fresh = 0, overlapX = 0, overlapY = 0, freshX = 0, freshY = 0;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const px = Math.min(width - 1, x * step), py = Math.min(height - 1, y * step);
+      const p = py * width + px, k = p * 4, weight = pixels[k + 3];
+      if (!weight) continue;
+      if (!coverage[p]) {
+        fresh++;
+        freshX += x;
+        freshY += y;
+        continue;
+      }
+      overlap++;
+      overlapX += x;
+      overlapY += y;
+      let gap = colorGap(output, pixels, k, gain), edge = 0;
+      for (const [dx, dy] of edgeOffsets) {
+        const q = Math.min(height - 1, py + dy) * width + Math.min(width - 1, px + dx);
+        const z = q * 4;
+        if (!coverage[q] || !pixels[z + 3]) continue;
+        gap = Math.max(gap, colorGap(output, pixels, z, gain));
+        for (let channel = 0; channel < 3; channel++) {
+          edge = Math.max(edge, Math.abs(output[k + channel] - output[z + channel]),
+            Math.abs(pixels[k + channel] - pixels[z + channel]));
+        }
+      }
+      gaps[y * cols + x] = gap;
+      cost[y * cols + x] = 1.7 * gap + 0.55 * edge +
+        16 * (1 - Math.min(weight, coverage[p]) / 255);
+    }
+  }
+  if (overlap < 5 || fresh < 5) return null;
+  const dx = freshX / fresh - overlapX / overlap, dy = freshY / fresh - overlapY / overlap;
+  const vertical = Math.abs(dx) >= Math.abs(dy);
+  const direction = Math.sign(vertical ? dx : dy) || 1;
+  const lines = vertical ? rows : cols, length = vertical ? cols : rows;
+  const cell = (line, x) => vertical ? line * cols + x : x * cols + line;
+  const trail = new Int8Array(lines * length);
+  const path = new Float32Array(lines), widths = new Float32Array(lines);
+  let prior = new Float32Array(length), next = new Float32Array(length);
+  let first = -1, last;
+  for (let line = 0; line < lines; line++) {
+    let left = length, right = -1;
+    for (let x = 0; x < length; x++) {
+      if (cost[cell(line, x)] >= 0) {
+        left = Math.min(left, x);
+        right = x;
+      }
+    }
+    if (right < 0 && first < 0) continue;
+    if (first < 0) first = line;
+    last = line;
+    const middle = (left + right) / 2;
+    for (let x = 0; x < length; x++) {
+      let closest = x, value = prior[x];
+      for (let j = Math.max(0, x - 3); j <= Math.min(length - 1, x + 3); j++) {
+        const alternative = prior[j] + 5 * Math.abs(x - j);
+        if (alternative < value) {
+          value = alternative;
+          closest = j;
+        }
+      }
+      const energy = cost[cell(line, x)];
+      next[x] = value + (right < 0 ? 0 : energy < 0 ? 1800 :
+        energy + 42 * Math.abs(x - middle) / Math.max(1, right - left));
+      trail[line * length + x] = closest - x;
+    }
+    [prior, next] = [next, prior];
+  }
+  let x = prior.indexOf(Math.min(...prior));
+  for (let line = last; line >= first; line--) {
+    path[line] = x * step;
+    // 安静区域过渡宽些，明显有错位的地方少混合，保住物体边缘。
+    const gap = gaps[cell(line, x)];
+    widths[line] = Math.max(2, (1.5 - Math.min(1.2, gap / 25)) * step);
+    x += trail[line * length + x];
+  }
+  path.fill(path[first], 0, first);
+  widths.fill(widths[first], 0, first);
+  return { path, widths, step, direction, vertical };
+}
+
 async function blend(cv, images, poses, report, pause) {
   const bounds = extent([...poses].flatMap(([index, pose]) => corners(pose, images[index])));
   const spanX = bounds[2] - bounds[0], spanY = bounds[3] - bounds[1];
@@ -221,20 +317,31 @@ async function blend(cv, images, poses, report, pause) {
       }
       ratios.sort((a, b) => a - b);
       const gain = ratios.length >= 20 ? Math.min(1.5, Math.max(0.67, ratios[ratios.length >> 1])) : 1;
+      const seam = done ? findSeam(output, pixels, confidence, width, height, gain) : null;
       for (let p = 0; p < confidence.length; p++) {
         const k = p * 4, weight = pixels[k + 3], prior = confidence[p];
         if (weight === 0) continue;
+        let mix = 1;
+        if (prior) {
+          if (!seam) continue;
+          const x = p % width, y = Math.floor(p / width);
+          const line = (seam.vertical ? y : x) / seam.step;
+          const index = Math.floor(line), next = Math.min(index + 1, seam.path.length - 1);
+          const fraction = line - index;
+          const center = seam.path[index] + fraction * (seam.path[next] - seam.path[index]);
+          const feather = seam.widths[index] + fraction * (seam.widths[next] - seam.widths[index]);
+          const across = seam.vertical ? x : y;
+          const t = Math.max(0, Math.min(1, 0.5 + (across - center) * seam.direction / (2 * feather)));
+          mix = t * t * (3 - 2 * t);
+        }
         const r = Math.min(255, pixels[k] * gain);
         const g = Math.min(255, pixels[k + 1] * gain);
         const b = Math.min(255, pixels[k + 2] * gain);
-        const difference = (Math.abs(output[k] - r) + Math.abs(output[k + 1] - g) + Math.abs(output[k + 2] - b)) / 3;
-        // 差异很大时优先用单张，减少近景重影。
-        const mix = prior === 0 ? 1 : difference >= 35 ? Number(weight > prior) : weight / (weight + prior);
         output[k] += (r - output[k]) * mix;
         output[k + 1] += (g - output[k + 1]) * mix;
         output[k + 2] += (b - output[k + 2]) * mix;
         output[k + 3] = 255;
-        confidence[p] = Math.max(prior, weight);
+        confidence[p] = Math.round(prior + (weight - prior) * mix);
       }
     } finally { source.delete(); warped.delete(); transform.delete(); }
     report("blend", ++done, poses.size);
