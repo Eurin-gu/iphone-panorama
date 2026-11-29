@@ -2,7 +2,7 @@ const sweepLimit = 12;
 let currentSweep;
 
 function sweepWorker(onProgress) {
-  const worker = new Worker("./sweep-worker.js?v=8");
+  const worker = new Worker("./sweep-worker.js?v=9");
   let pending;
   function answer(error, data) {
     if (!pending) return;

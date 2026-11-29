@@ -106,14 +106,15 @@ function patchError(from, to, ax, ay, bx, by, radius) {
   return error / (n * n);
 }
 
-function searchPatch(from, to, ax, ay, bx, by, sx, sy, radius) {
+function searchPatch(from, to, ax, ay, bx, by, sx, sy, radius, bias = 0) {
   if (!visiblePatch(from, ax, ay, radius)) return null;
   let best = null, low = Infinity;
   for (let y = by - sy; y <= by + sy; y++) {
     for (let x = bx - sx; x <= bx + sx; x++) {
       const error = patchError(from, to, ax, ay, x, y, radius);
-      if (error < low) {
-        low = error;
+      const score = bias ? error + bias * (Math.abs(x - bx) + Math.abs(y - by)) : error;
+      if (score < low) {
+        low = score;
         best = { x, y, error };
       }
     }
@@ -334,6 +335,82 @@ async function refineSweep(frames, report, pause) {
   return { scale, size, layers: [...known].map(([i, pose]) => ({ image: ordered[i].frame, pose })) };
 }
 
+function sweepOverlapPlane(pixels, width, w, h, scale) {
+  const gray = new Uint8Array(w * h), mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      const k = (Math.floor(y / scale) * width + Math.floor(x / scale)) * 4;
+      gray[p] = (77 * pixels[k] + 150 * pixels[k + 1] + 29 * pixels[k + 2]) >> 8;
+      mask[p] = pixels[k + 3] >= 100 ? 255 : 0;
+    }
+  }
+  return gradients(gray, mask, w, h);
+}
+
+function sweepSeamCenter(seam, y) {
+  const i = Math.floor(y / seam.step), next = Math.min(i + 1, seam.path.length - 1);
+  return seam.path[i] + (seam.path[next] - seam.path[i]) * (y / seam.step - i);
+}
+
+function sweepLocalShift(reference, next, center, y) {
+  const shifts = [];
+  for (let d = -20; d <= 20; d += 10) {
+    const x = center + d;
+    if (!visiblePatch(reference, x, y, 5) || !visiblePatch(next, x, y, 5)) continue;
+    const before = patchError(reference, next, x, y, x, y, 5);
+    if (before < 6) continue;
+    const best = searchPatch(reference, next, x, y, x, y, 6, 6, 5, 0.16);
+    const dx = best.x - x, dy = best.y - y;
+    if (Math.hypot(dx, dy) > 6 || best.error > 18 || best.error > before * 0.63) continue;
+    const back = searchPatch(next, reference, best.x, best.y, x, y, 3, 3, 5, 0.16);
+    if (Math.hypot(back.x - x, back.y - y) <= 1.5) shifts.push({ dx, dy });
+  }
+  if (shifts.length < 2) return [0, 0];
+  const dx = medianSweep(shifts.map(p => p.dx)), dy = medianSweep(shifts.map(p => p.dy));
+  return shifts.filter(p => Math.hypot(p.dx - dx, p.dy - dy) <= 1.6).length >= Math.max(2, shifts.length * 0.67)
+    ? [dx, dy] : [0, 0];
+}
+
+function alignSweepOverlap(output, pixels, width, height, seam) {
+  const scale = Math.min(1, 720 / Math.max(width, height));
+  const w = Math.floor(width * scale), h = Math.floor(height * scale);
+  const reference = sweepOverlapPlane(output, width, w, h, scale);
+  const next = sweepOverlapPlane(pixels, width, w, h, scale);
+  const spacing = 14, offsets = [[0, 0]];
+  for (let y = spacing; y < h; y += spacing) {
+    const center = Math.round(sweepSeamCenter(seam, y / scale) * scale);
+    offsets.push(sweepLocalShift(reference, next, center, y));
+  }
+  offsets.push([0, 0]);
+  if (!offsets.some(([x, y]) => x || y)) return pixels;
+  const radius = 42 / scale, aligned = pixels.slice();
+  // 只在接缝附近逐渐加入小幅位移，画面其它地方继续用原来的投影。
+  for (let y = 1; y < height - 1; y++) {
+    const pos = Math.min(offsets.length - 1, y * scale / spacing);
+    const i = Math.min(offsets.length - 2, Math.floor(pos)), f = pos - i;
+    const dx = (offsets[i][0] * (1 - f) + offsets[i + 1][0] * f) / scale;
+    const dy = (offsets[i][1] * (1 - f) + offsets[i + 1][1] * f) / scale;
+    if (Math.abs(dx) + Math.abs(dy) < 0.05) continue;
+    const center = sweepSeamCenter(seam, y);
+    for (let x = Math.max(1, Math.ceil(center - radius)); x < Math.min(width - 1, center + radius); x++) {
+      const t = Math.min(1, 1.32 * (1 - Math.abs(x - center) / radius));
+      const weight = t * t * (3 - 2 * t);
+      const sx = x + dx * weight, sy = y + dy * weight;
+      if (sx < 0 || sy < 0 || sx >= width - 1 || sy >= height - 1) continue;
+      const ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy;
+      const k = (iy * width + ix) * 4, q = k + width * 4, p = (y * width + x) * 4;
+      if (!pixels[p + 3] || Math.min(pixels[k + 3], pixels[k + 7], pixels[q + 3], pixels[q + 7]) < 100) continue;
+      for (let c = 0; c < 3; c++) {
+        const top = pixels[k + c] + (pixels[k + c + 4] - pixels[k + c]) * fx;
+        const bottom = pixels[q + c] + (pixels[q + c + 4] - pixels[q + c]) * fx;
+        aligned[p + c] = top + (bottom - top) * fy;
+      }
+    }
+  }
+  return aligned;
+}
+
 async function finishCameraSweep(frames, report, pause) {
   const { scale: registration, size, layers } = await refineSweep(frames, report, pause);
   // 用各帧旋转角的中位数来摆正输出，减小某一帧略倾造成的边缘裁剪。
@@ -348,7 +425,7 @@ async function finishCameraSweep(frames, report, pause) {
   const output = new Uint8ClampedArray(w * h * 4), coverage = new Uint8Array(w * h);
   for (const [i, { image, pose }] of layers.entries()) {
     const pixels = projectRegisteredSweep(image, w, h, scale, minX, minY, pose, registration, size);
-    mergeLayer(output, coverage, pixels, w, h, i > 0);
+    mergeLayer(output, coverage, pixels, w, h, i > 0, alignSweepOverlap);
     report("blend", i + 1, layers.length);
     if (pause) await pause();
   }

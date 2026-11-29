@@ -9,7 +9,7 @@ self.addEventListener("unhandledrejection", event => fail(event.reason));
 async function start() {
   try {
     const { engine } = await loadPanoramaEngine(
-      () => importScripts("./vendor/opencv.js?v=3", "./stitch.js?v=8"),
+      () => importScripts("./vendor/opencv.js?v=3", "./stitch.js?v=9"),
       stage => self.postMessage({ stage })
     );
     self.onmessage = async ({ data: images }) => {
