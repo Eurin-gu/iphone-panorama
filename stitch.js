@@ -300,7 +300,8 @@ async function blend(cv, images, poses, report, pause) {
     for (let y = 0; y < source.rows; y++) {
       for (let x = 0; x < source.cols; x++) {
         const distance = Math.min(x + 1, source.cols - x, y + 1, source.rows - y);
-        sourcePixels[(y * source.cols + x) * 4 + 3] = Math.min(255, distance * 3);
+        const alpha = (y * source.cols + x) * 4 + 3;
+        sourcePixels[alpha] = Math.min(sourcePixels[alpha], distance * 3);
       }
     }
     try {

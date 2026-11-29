@@ -4,6 +4,7 @@ const limit = 10;
 const canvas = document.createElement("canvas");
 const context = canvas.getContext("2d", { willReadFrequently: true });
 let busy = false, stream, outputURL, outputFile;
+let sweepActive = false;
 let thumbnails = Promise.resolve();
 let compatibleEngine;
 const stages = {
@@ -31,7 +32,7 @@ function showError(text, stage, error) {
   const reason = String(error?.message || error || "浏览器未提供更多信息")
     .replace(/(?:blob:)?(?:https?|file):\/\/[^\s)]+/gi, "[地址已省略]")
     .slice(0, 600);
-  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}\n网页版本：5`;
+  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}\n网页版本：6`;
   $("copy-status").textContent = "";
   $("error-details").hidden = false;
 }
@@ -49,12 +50,14 @@ $("copy-error").addEventListener("click", async () => {
 });
 
 function controls() {
-  $("stitch").disabled = busy || photos.length < 2;
-  $("clear").disabled = busy || photos.length === 0;
-  $("pick").disabled = busy || photos.length >= limit;
-  $("open-camera").disabled = busy || photos.length >= limit;
-  $("take").disabled = busy || photos.length >= limit;
-  for (const button of $("photos").querySelectorAll("button")) button.disabled = busy;
+  const locked = busy || sweepActive;
+  $("stitch").disabled = locked || photos.length < 2;
+  $("clear").disabled = locked || photos.length === 0;
+  $("pick").disabled = locked || photos.length >= limit;
+  $("open-camera").disabled = locked;
+  $("take").disabled = locked || photos.length >= limit;
+  $("start-sweep").disabled = locked || !stream;
+  for (const button of $("photos").querySelectorAll("button")) button.disabled = locked;
 }
 
 function renderPhotos() {
@@ -152,14 +155,17 @@ $("clear").addEventListener("click", () => {
 });
 
 function closeCamera() {
+  const wasOpen = !!stream;
   stream?.getTracks().forEach(track => track.stop());
   stream = undefined;
   $("video").srcObject = null;
   $("camera-panel").hidden = true;
+  if (wasOpen) window.dispatchEvent(new Event("panorama-camera-closed"));
+  controls();
 }
 
 $("open-camera").addEventListener("click", async () => {
-  if (stream) return $("take").focus();
+  if (stream) return $("start-sweep").focus();
   if (!navigator.mediaDevices?.getUserMedia) return $("capture-input").click();
   $("open-camera").disabled = true;
   try {
@@ -197,6 +203,28 @@ function jpg(target) {
   });
 }
 
+async function showPanorama({ width, height, data }, summary) {
+  resetResult();
+  canvas.width = width;
+  canvas.height = height;
+  // JPG 需要实色，透明区域导出为黑色。
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+  context.putImageData(new ImageData(data, width, height), 0, 0);
+  const blob = await jpg(canvas);
+  outputURL = URL.createObjectURL(blob);
+  outputFile = new File([blob], `全景图-${Date.now()}.jpg`, { type: blob.type });
+  $("panorama").src = outputURL;
+  $("download").href = outputURL;
+  $("download").download = outputFile.name;
+  $("share").hidden = !navigator.canShare?.({ files: [outputFile] });
+  $("dimensions").textContent = `${width} × ${height}`;
+  $("used").textContent = summary;
+  $("result").hidden = false;
+  $("result-title").focus();
+  canvas.width = canvas.height = 1;
+  message("");
+}
+
 $("take").addEventListener("click", async () => {
   const video = $("video");
   if (!video.videoWidth || video.readyState < 2) return;
@@ -222,7 +250,7 @@ function reportStage(phase, done, total) {
 function runWorker(images) {
   return new Promise((resolve, reject) => {
     let worker, stage = "打开后台拼接", submitted = false;
-    try { worker = new Worker("./worker.js?v=5"); }
+    try { worker = new Worker("./worker.js?v=6"); }
     catch (error) {
       reject(Object.assign(new Error(`worker.js：${error.message}`), { stage, startup: true }));
       return;
@@ -277,6 +305,17 @@ function loadScript(path) {
   });
 }
 
+async function loadCompatibleEngine(report) {
+  if (!compatibleEngine) {
+    const { engine } = await loadPanoramaEngine(async () => {
+      await loadScript("./vendor/opencv.js?v=3");
+      if (!globalThis.stitchPanorama) await loadScript("./stitch.js?v=6");
+    }, report);
+    compatibleEngine = engine;
+  }
+  return { engine: compatibleEngine };
+}
+
 async function runPanorama(images) {
   try { return { result: await runWorker(images), compatible: false }; }
   catch (error) {
@@ -286,16 +325,10 @@ async function runPanorama(images) {
     message("后台拼接未能启动，正在切换兼容模式…");
     const report = (phase, done, total) => { stage = reportStage(phase, done, total); };
     try {
-      if (!compatibleEngine) {
-        const { engine } = await loadPanoramaEngine(async () => {
-          await loadScript("./vendor/opencv.js?v=3");
-          if (!globalThis.stitchPanorama) await loadScript("./stitch.js?v=5");
-        }, report);
-        compatibleEngine = engine;
-      }
+      const { engine } = await loadCompatibleEngine(report);
       const pause = () => new Promise(resolve => setTimeout(resolve, 0));
       await pause();
-      return { result: await stitchPanorama(compatibleEngine, images, report, pause), compatible: true };
+      return { result: await stitchPanorama(engine, images, report, pause), compatible: true };
     } catch (error) {
       if (error.message?.startsWith("找不到能对齐的照片")) throw Object.assign(error, { stage });
       throw Object.assign(new Error(`${error.message} 后台：${backgroundError.stage} · ${backgroundError.message}`), {
@@ -341,30 +374,14 @@ $("stitch").addEventListener("click", async () => {
     message("正在加载拼接模块…");
     stage = "启动拼接";
     const { result, compatible } = await runPanorama(images);
-    const { width, height, data, used, skipped } = result;
+    const { used, skipped } = result;
     stage = "导出 JPG";
-    canvas.width = width;
-    canvas.height = height;
-    // JPG 用深色填充透视变换留下的空白区域。
-    for (let i = 3; i < data.length; i += 4) data[i] = 255;
-    context.putImageData(new ImageData(data, width, height), 0, 0);
-    const blob = await jpg(canvas);
-    outputURL = URL.createObjectURL(blob);
-    outputFile = new File([blob], `全景图-${Date.now()}.jpg`, { type: blob.type });
-    $("panorama").src = outputURL;
-    $("download").href = outputURL;
-    $("download").download = outputFile.name;
-    $("share").hidden = !navigator.canShare?.({ files: [outputFile] });
-    $("dimensions").textContent = `${width} × ${height}`;
     const summary = skipped.length
       ? `已拼入 ${used.length}/${photos.length} 张。` +
         skipped.map(({ index, reason }) => `第 ${index + 1} 张：${reason}。`).join("") +
         "可以在漏掉的照片与上一张之间补拍一张。"
       : `已拼入全部 ${used.length} 张照片。`;
-    $("used").textContent = compatible ? `${summary} 本次使用兼容模式。` : summary;
-    $("result").hidden = false;
-    $("result-title").focus();
-    message("");
+    await showPanorama(result, compatible ? `${summary} 本次使用兼容模式。` : summary);
   } catch (error) {
     const hint = error.hint || (error.message?.startsWith("找不到能对齐的照片")
       ? error.message : "拼接失败。请展开错误详情查看原因。");

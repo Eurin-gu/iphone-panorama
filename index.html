@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f6f7f4">
-  <meta name="description" content="用 iPhone 拍照或选图，在 Safari 本地拼接全景。">
+  <meta name="description" content="用 iPhone 后摄连续扫拍，在 Safari 实时预览全景。">
   <title>手机全景拼接</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=6">
   <script src="engine.js?v=4" defer></script>
-  <script src="app.js?v=5" defer></script>
+  <script src="app.js?v=6" defer></script>
+  <script src="live-ui.js?v=6" defer></script>
 </head>
 <body>
   <main>
@@ -19,35 +20,43 @@
     </header>
 
     <section class="intro">
-      <h1>把几张照片<br>拼成一张全景</h1>
-      <p>从相册选择有重叠的照片，或者用后置相机逐张拍摄。</p>
+      <h1>边扫边看全景</h1>
+      <p>打开后摄，慢慢转动手机，取景时就能看到全景展开。</p>
+      <button type="button" id="open-camera" class="solid">打开后摄</button>
     </section>
 
     <div class="layout">
       <section class="workspace" aria-labelledby="photo-title">
         <div class="section-head"><h2 id="photo-title">待拼接照片</h2><span id="count">0 张</span></div>
         <section id="camera-panel" hidden aria-label="相机取景">
+          <div id="sweep-view" hidden>
+            <div class="sweep-head"><span>全景预览</span><span id="sweep-count">0 帧</span></div>
+            <canvas id="sweep-preview" width="960" height="252" aria-label="正在生成的全景预览"></canvas>
+          </div>
           <video id="video" autoplay muted playsinline></video>
-          <p class="hint">站在原地转动手机，让相邻两张保留约三到五成重叠。</p>
+          <p class="hint" id="sweep-hint">按「开始扫拍」，站在原地缓慢向左或向右转动。</p>
           <div class="actions">
-            <button type="button" class="solid" id="take">拍下一张</button>
+            <button type="button" class="solid" id="start-sweep">开始扫拍</button>
+            <button type="button" class="solid" id="finish-sweep" hidden disabled>完成全景</button>
+            <button type="button" class="plain" id="take">拍单张</button>
             <button type="button" class="plain" id="close-camera">关闭相机</button>
           </div>
         </section>
-        <div id="empty">
-          <span class="stack" aria-hidden="true"></span>
-          <p>添加至少两张同一场景的照片</p>
-        </div>
-        <ul id="photos" aria-label="已选照片" hidden></ul>
-        <div class="actions upload">
-          <button type="button" id="pick" class="plain">从相册选图</button>
-          <button type="button" id="open-camera" class="plain">打开后摄</button>
-          <input id="input" type="file" accept="image/*" multiple hidden>
-          <input id="capture-input" type="file" accept="image/*" capture="environment" hidden>
-        </div>
-        <div class="footer-actions">
-          <button type="button" class="solid" id="stitch" disabled>开始拼接</button>
-          <button type="button" class="text-button" id="clear" disabled>清空</button>
+        <div id="still-controls">
+          <div id="empty">
+            <span class="stack" aria-hidden="true"></span>
+            <p>添加至少两张同一场景的照片</p>
+          </div>
+          <ul id="photos" aria-label="已选照片" hidden></ul>
+          <div class="actions upload">
+            <button type="button" id="pick" class="plain">从相册选图</button>
+            <input id="input" type="file" accept="image/*" multiple hidden>
+            <input id="capture-input" type="file" accept="image/*" capture="environment" hidden>
+          </div>
+          <div class="footer-actions">
+            <button type="button" class="solid" id="stitch" disabled>开始拼接</button>
+            <button type="button" class="text-button" id="clear" disabled>清空</button>
+          </div>
         </div>
         <progress id="progress" hidden max="100"></progress>
         <p class="status" id="status" role="status" aria-live="polite"></p>
@@ -62,8 +71,8 @@
       <aside class="guide" aria-label="拍摄建议">
         <h2>拍摄时这样做</h2>
         <div class="diagram" aria-hidden="true"><i></i><i></i><i></i></div>
-        <p>相邻照片保留约三到五成重叠。</p>
-        <p>站在原地转动手机，尽量少横移，近处物体会更容易对齐。</p>
+        <p>扫拍时尽量保持手机水平，从一边匀速转向另一边。</p>
+        <p>站在原地转动镜头，近处物体会更容易对齐。</p>
       </aside>
     </div>
 

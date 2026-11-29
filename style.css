@@ -24,6 +24,7 @@ h1 { margin: 0 0 12px; font-size: clamp(2rem, 7.6vw, 3.2rem); line-height: 1.18;
 h1 br { display: none; }
 p { line-height: 1.65; }
 .intro p { color: var(--dim); margin: 0; }
+.intro button { margin-top: 15px; }
 h2 { margin: 0; font-size: 1.14rem; letter-spacing: -.015em; }
 .layout { display: grid; grid-template-columns: minmax(0, 1fr) 254px; align-items: start; gap: 18px; }
 .workspace, .guide { border: 1px solid var(--border); border-radius: 20px; padding: 20px; background: white; }
@@ -64,6 +65,12 @@ progress { accent-color: #368570; width: 100%; margin-top: 12px; height: 9px; }
 #photos button span { display: grid; place-items: center; border-radius: 50%; width: 24px; height: 24px; background: #142623de; color: white; font-size: 20px; line-height: 1; }
 #camera-panel { margin-bottom: 14px; }
 video { width: 100%; max-height: 56vh; background: #172421; border-radius: 12px; display: block; }
+#sweep-view { margin-bottom: 9px; border-radius: 12px; background: #172b2a; color: #f5faf6; overflow: hidden; }
+.sweep-head { display: flex; justify-content: space-between; padding: 9px 11px 4px; font-size: .875rem; }
+#sweep-preview { display: block; width: 100%; height: auto; }
+#camera-panel.scanning video { max-height: 34vh; }
+#camera-panel .actions { margin-top: 8px; }
+#sweep-hint { min-height: 1.65em; }
 .hint { color: var(--dim); font-size: .9rem; margin: 8px 0 10px; }
 .result { margin-top: 16px; }
 #panorama { display: block; width: 100%; max-height: 70vh; object-fit: contain; background: #172421; border-radius: 12px; }
