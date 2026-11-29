@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f7f4">
+  <meta name="description" content="用 iPhone 拍照或选图，在 Safari 本地拼接全景。">
+  <title>手机全景拼接</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span> 手机全景拼接</div>
+      <span class="privacy"><i></i> 本机处理</span>
+    </header>
+
+    <section class="intro">
+      <h1>把几张照片<br>拼成一张全景</h1>
+      <p>从相册选择有重叠的照片，或者用后置相机逐张拍摄。</p>
+    </section>
+
+    <div class="layout">
+      <section class="workspace" aria-labelledby="photo-title">
+        <div class="section-head"><h2 id="photo-title">待拼接照片</h2><span id="count">0 张</span></div>
+        <section id="camera-panel" hidden aria-label="相机取景">
+          <video id="video" autoplay muted playsinline></video>
+          <p class="hint">站在原地转动手机，让相邻两张保留约三到五成重叠。</p>
+          <div class="actions">
+            <button type="button" class="solid" id="take">拍下一张</button>
+            <button type="button" class="plain" id="close-camera">关闭相机</button>
+          </div>
+        </section>
+        <div id="empty">
+          <span class="stack" aria-hidden="true"></span>
+          <p>添加至少两张同一场景的照片</p>
+        </div>
+        <ul id="photos" aria-label="已选照片" hidden></ul>
+        <div class="actions upload">
+          <button type="button" id="pick" class="plain">从相册选图</button>
+          <button type="button" id="open-camera" class="plain">打开后摄</button>
+          <input id="input" type="file" accept="image/*" multiple hidden>
+          <input id="capture-input" type="file" accept="image/*" capture="environment" hidden>
+        </div>
+        <div class="footer-actions">
+          <button type="button" class="solid" id="stitch" disabled>开始拼接</button>
+          <button type="button" class="text-button" id="clear" disabled>清空</button>
+        </div>
+        <progress id="progress" hidden max="100"></progress>
+        <p class="status" id="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <aside class="guide" aria-label="拍摄建议">
+        <h2>拍摄时这样做</h2>
+        <div class="diagram" aria-hidden="true"><i></i><i></i><i></i></div>
+        <p>相邻照片保留约三到五成重叠。</p>
+        <p>站在原地转动手机，尽量少横移，近处物体会更容易对齐。</p>
+      </aside>
+    </div>
+
+    <section id="result" class="workspace result" hidden aria-labelledby="result-title">
+      <div class="section-head"><h2 id="result-title" tabindex="-1">拼接结果</h2><span id="dimensions"></span></div>
+      <img id="panorama" alt="合成后的全景图">
+      <p id="used" class="hint"></p>
+      <div class="actions">
+        <button type="button" id="share" class="solid" hidden>分享或存到照片</button>
+        <a id="download" class="plain" download="全景图.jpg">下载 JPG</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
