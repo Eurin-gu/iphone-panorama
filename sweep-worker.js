@@ -1,4 +1,4 @@
-importScripts("./stitch.js?v=7", "./sweep.js?v=7");
+importScripts("./stitch.js?v=8", "./sweep.js?v=8");
 
 function sendError(error, stage) {
   self.postMessage({ error: { name: error?.name || "Error", message: error?.message || String(error), stage } });

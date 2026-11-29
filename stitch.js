@@ -187,9 +187,9 @@ function cropBorders(data, confidence, width, height) {
 }
 
 function colorGap(a, b, offset, gain) {
-  return (Math.abs(a[offset] - Math.min(255, b[offset] * gain)) +
-          Math.abs(a[offset + 1] - Math.min(255, b[offset + 1] * gain)) +
-          Math.abs(a[offset + 2] - Math.min(255, b[offset + 2] * gain))) / 3;
+  return (Math.abs(a[offset] - Math.min(255, b[offset] * gain[0])) +
+          Math.abs(a[offset + 1] - Math.min(255, b[offset + 1] * gain[1])) +
+          Math.abs(a[offset + 2] - Math.min(255, b[offset + 2] * gain[2]))) / 3;
 }
 
 function findSeam(output, pixels, coverage, width, height, gain) {
@@ -274,7 +274,7 @@ function findSeam(output, pixels, coverage, width, height, gain) {
     path[line] = x * step;
     // 安静区域过渡宽些，明显有错位的地方少混合，保住物体边缘。
     const gap = gaps[cell(line, x)];
-    widths[line] = Math.max(2, (1.5 - Math.min(1.2, gap / 25)) * step);
+    widths[line] = Math.max(2, (0.45 + 2.8 * Math.max(0, 1 - gap / 28) ** 2) * step);
     x += trail[line * length + x];
   }
   path.fill(path[first], 0, first);
@@ -283,16 +283,21 @@ function findSeam(output, pixels, coverage, width, height, gain) {
 }
 
 function mergeLayer(output, confidence, pixels, width, height, hasPrior) {
-  const ratios = [];
+  const ratios = [[], [], []];
   for (let p = 0; p < confidence.length; p += 53) {
     const k = p * 4;
     if (confidence[p] < 100 || pixels[k + 3] < 100) continue;
-    const a = output[k] + output[k + 1] + output[k + 2];
-    const b = pixels[k] + pixels[k + 1] + pixels[k + 2];
-    if (Math.min(a, b) > 90 && Math.max(a, b) < 700) ratios.push(a / b);
+    for (let c = 0; c < 3; c++) {
+      const a = output[k + c], b = pixels[k + c];
+      if (Math.min(a, b) > 30 && Math.max(a, b) < 236) ratios[c].push(a / b);
+    }
   }
-  ratios.sort((a, b) => a - b);
-  const gain = ratios.length >= 20 ? Math.min(1.5, Math.max(0.67, ratios[ratios.length >> 1])) : 1;
+  // 按颜色通道补偿，兼顾曝光变化和自动白平衡造成的偏色。
+  const gain = ratios.map(channel => {
+    if (channel.length < 20) return 1;
+    channel.sort((a, b) => a - b);
+    return Math.min(1.5, Math.max(0.67, channel[channel.length >> 1]));
+  });
   const seam = hasPrior ? findSeam(output, pixels, confidence, width, height, gain) : null;
   for (let p = 0; p < confidence.length; p++) {
     const k = p * 4, weight = pixels[k + 3], prior = confidence[p];
@@ -310,9 +315,9 @@ function mergeLayer(output, confidence, pixels, width, height, hasPrior) {
       const t = Math.max(0, Math.min(1, 0.5 + (across - center) * seam.direction / (2 * feather)));
       mix = t * t * (3 - 2 * t);
     }
-    const r = Math.min(255, pixels[k] * gain);
-    const g = Math.min(255, pixels[k + 1] * gain);
-    const b = Math.min(255, pixels[k + 2] * gain);
+    const r = Math.min(255, pixels[k] * gain[0]);
+    const g = Math.min(255, pixels[k + 1] * gain[1]);
+    const b = Math.min(255, pixels[k + 2] * gain[2]);
     output[k] += (r - output[k]) * mix;
     output[k + 1] += (g - output[k + 1]) * mix;
     output[k + 2] += (b - output[k + 2]) * mix;

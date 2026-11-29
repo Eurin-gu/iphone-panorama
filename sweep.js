@@ -1,17 +1,14 @@
-function projectSweepFrame(image, width = image.width, height = image.height,
-  scale = 1, left = 0, top = 0, feather = false) {
+function projectSweepFrame(image, width = image.width, height = image.height, scale = 1) {
   const sw = image.width, sh = image.height, source = image.data;
   const cx = (sw - 1) / 2, cy = (sh - 1) / 2, focal = 0.85 * Math.max(sw, sh);
   const result = new Uint8ClampedArray(width * height * 4);
-  const x0 = Math.max(0, Math.ceil(left)), x1 = Math.min(width, Math.ceil(left + sw * scale));
-  const y0 = Math.max(0, Math.ceil(top)), y1 = Math.min(height, Math.ceil(top + sh * scale));
-  for (let x = x0; x < x1; x++) {
-    const angle = ((x - left) / scale - cx) / focal;
+  for (let x = 0; x < width; x++) {
+    const angle = (x / scale - cx) / focal;
     const sx = cx + focal * Math.tan(angle);
     if (sx < 0 || sx >= sw - 1) continue;
     const stretch = 1 / Math.cos(angle), ix = Math.floor(sx), fx = sx - ix;
-    for (let y = y0; y < y1; y++) {
-      const sy = cy + ((y - top) / scale - cy) * stretch;
+    for (let y = 0; y < height; y++) {
+      const sy = cy + (y / scale - cy) * stretch;
       if (sy < 0 || sy >= sh - 1) continue;
       const iy = Math.floor(sy), fy = sy - iy;
       const a = (iy * sw + ix) * 4, b = a + 4 * sw, p = (y * width + x) * 4;
@@ -20,7 +17,7 @@ function projectSweepFrame(image, width = image.width, height = image.height,
         const lower = source[b + c] + fx * (source[b + 4 + c] - source[b + c]);
         result[p + c] = upper + fy * (lower - upper);
       }
-      result[p + 3] = feather ? Math.min(255, 3 * Math.min(sx + 1, sw - sx, sy + 1, sh - sy)) : 255;
+      result[p + 3] = 255;
     }
   }
   return { width, height, data: result };
@@ -67,12 +64,12 @@ function visiblePatch(plane, x, y, size) {
     mask[(y + r) * w + x - r] && mask[(y + r) * w + x + r];
 }
 
-function sweepPoints(plane) {
+function sweepPoints(plane, cols = 8, rows = 5) {
   const points = [];
-  for (let row = 0; row < 5; row++) {
-    for (let col = 0; col < 8; col++) {
-      const cx = Math.round((col + 0.5) * plane.width / 8);
-      const cy = Math.round((row + 0.5) * plane.height / 5);
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const cx = Math.round((col + 0.5) * plane.width / cols);
+      const cy = Math.round((row + 0.5) * plane.height / rows);
       let best, strongest = 10;
       for (let y = cy - 6; y <= cy + 6; y += 6) {
         for (let x = cx - 6; x <= cx + 6; x += 6) {
@@ -134,20 +131,30 @@ function medianSweep(values) {
   return values[Math.floor(values.length / 2)];
 }
 
-function estimateSweep(reference, next, points, prediction) {
+function matchSweepPatches(reference, next, points, prediction, refine = false) {
   const matches = [];
   for (const { x, y, strength } of points) {
     const coarse = searchPatch(reference.half, next.half, x >> 1, y >> 1,
-      Math.round((x - prediction[0]) / 2), Math.round((y - prediction[1]) / 2), 7, 4, 3);
+      Math.round((x - prediction[0]) / 2), Math.round((y - prediction[1]) / 2),
+      refine ? 10 : 7, refine ? 7 : 4, 3);
     if (!coarse) continue;
     const fine = searchPatch(reference.full, next.full, x, y,
       coarse.x * 2 + (x & 1), coarse.y * 2 + (y & 1), 2, 2, 4);
     if (!fine || fine.error > Math.max(13, 0.65 * strength)) continue;
+    if (refine) {
+      const back = searchPatch(next.full, reference.full, fine.x, fine.y, x, y, 3, 3, 4);
+      if (!back || Math.hypot(back.x - x, back.y - y) > 1.5) continue;
+    }
     const at = (dx, dy) => patchError(reference.full, next.full, x, y, fine.x + dx, fine.y + dy, 4);
     const subX = centerOffset(at(-1, 0), fine.error, at(1, 0));
     const subY = centerOffset(at(0, -1), fine.error, at(0, 1));
-    matches.push({ dx: x - fine.x - subX, dy: y - fine.y - subY, y });
+    matches.push({ x, y, dx: x - fine.x - subX, dy: y - fine.y - subY });
   }
+  return matches;
+}
+
+function estimateSweep(reference, next, points, prediction) {
+  const matches = matchSweepPatches(reference, next, points, prediction);
   if (matches.length < 8) return null;
   const dx = medianSweep(matches.map(p => p.dx)), dy = medianSweep(matches.map(p => p.dy));
   const inliers = matches.filter(p => Math.hypot(p.dx - dx, p.dy - dy) <= 3.5);
@@ -203,20 +210,146 @@ class CameraSweep {
   }
 }
 
-async function finishCameraSweep(frames, report, pause) {
+function similarityFor(points) {
+  const avg = key => points.reduce((sum, p) => sum + p[key], 0) / points.length;
+  const x = avg("x"), y = avg("y"), u = x - avg("dx"), v = y - avg("dy");
+  let dot = 0, cross = 0, length = 0;
+  for (const p of points) {
+    const ax = p.x - p.dx - u, ay = p.y - p.dy - v;
+    const bx = p.x - x, by = p.y - y;
+    dot += ax * bx + ay * by;
+    cross += ax * by - ay * bx;
+    length += ax * ax + ay * ay;
+  }
+  const a = dot / length, b = cross / length;
+  return [a, -b, x - a * u + b * v, b, a, y - b * u - a * v, 0, 0, 1];
+}
+
+function fitSweepPair(reference, next, prediction) {
+  const [dx, dy] = prediction;
+  const initial = [1, 0, dx, 0, 1, dy, 0, 0, 1];
+  const matches = matchSweepPatches(reference, next, sweepPoints(reference.full, 12, 8), prediction, true);
+  if (matches.length < 8) return initial;
+  const { width, height } = reference.full;
+  const inlierError = (p, m) => {
+    const u = p.x - p.dx, v = p.y - p.dy;
+    return Math.hypot(m[0] * u + m[1] * v + m[2] - p.x, m[3] * u + m[4] * v + m[5] - p.y);
+  };
+  const reasonable = m => {
+    const scale = Math.hypot(m[0], m[3]);
+    if (scale < 0.95 || scale > 1.05 || Math.abs(Math.atan2(m[3], m[0])) > 0.11) return false;
+    const x = width / 2, y = height / 2;
+    return Math.hypot(m[0] * x + m[1] * y + m[2] - x - dx,
+      m[3] * x + m[4] * y + m[5] - y - dy) < 24;
+  };
+  let best = matches.filter(p => inlierError(p, initial) <= 2.6);
+  let bestError = best.reduce((sum, p) => sum + inlierError(p, initial), 0);
+  for (let i = 0; i < matches.length; i++) {
+    for (let j = i + 1; j < matches.length; j++) {
+      const a = matches[i], b = matches[j];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < 42) continue;
+      const candidate = similarityFor([a, b]);
+      if (!reasonable(candidate)) continue;
+      const inside = [];
+      let error = 0;
+      for (const p of matches) {
+        const e = inlierError(p, candidate);
+        if (e <= 2.6) { inside.push(p); error += e; }
+      }
+      if (inside.length > best.length || (inside.length === best.length && error < bestError)) {
+        best = inside;
+        bestError = error;
+      }
+    }
+  }
+  if (best.length < Math.max(7, matches.length * 0.4)) return initial;
+  const [l, t, r, b] = extent(best.map(p => [p.x, p.y]));
+  if (r - l < width * 0.12 || b - t < height * 0.24) return initial;
+  const refined = similarityFor(best);
+  return reasonable(refined) ? refined : initial;
+}
+
+function projectRegisteredSweep(image, width, height, scale, left, top, pose, registration, registeredSize) {
+  const sw = image.width, sh = image.height, source = image.data;
+  const dest = new Uint8ClampedArray(width * height * 4);
+  const crop = corners(pose, registeredSize);
+  const [minX, minY, maxX, maxY] = extent(crop);
+  const x0 = Math.max(0, Math.floor((minX - left) * scale));
+  const x1 = Math.min(width, Math.ceil((maxX - left) * scale));
+  const y0 = Math.max(0, Math.floor((minY - top) * scale));
+  const y1 = Math.min(height, Math.ceil((maxY - top) * scale));
+  const cx = (sw - 1) / 2, cy = (sh - 1) / 2, focal = 0.85 * Math.max(sw, sh);
+  const xs = new Float32Array(sw), stretch = new Float32Array(sw);
+  for (let x = 0; x < sw; x++) {
+    const angle = (x - cx) / focal;
+    xs[x] = cx + focal * Math.tan(angle);
+    stretch[x] = 1 / Math.cos(angle);
+  }
+  const [a, , tx, b, , ty] = pose;
+  const determinant = (a * a + b * b) * registration;
+  const dx = a / (scale * determinant), dy = -b / (scale * determinant);
+  for (let y = y0; y < y1; y++) {
+    const v = y / scale + top - ty, u = x0 / scale + left - tx;
+    let cylX = (a * u + b * v) / determinant, cylY = (a * v - b * u) / determinant;
+    for (let x = x0; x < x1; x++, cylX += dx, cylY += dy) {
+      if (cylX < 0 || cylX >= sw - 1) continue;
+      const base = Math.floor(cylX), frac = cylX - base;
+      const sx = xs[base] + frac * (xs[base + 1] - xs[base]);
+      const sy = cy + (cylY - cy) * (stretch[base] + frac * (stretch[base + 1] - stretch[base]));
+      if (sx < 0 || sx >= sw - 1 || sy < 0 || sy >= sh - 1) continue;
+      const ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy;
+      const p = (iy * sw + ix) * 4, q = p + 4 * sw, target = (y * width + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const upper = source[p + c] + fx * (source[p + c + 4] - source[p + c]);
+        const lower = source[q + c] + fx * (source[q + c + 4] - source[q + c]);
+        dest[target + c] = upper + fy * (lower - upper);
+      }
+      dest[target + 3] = Math.min(255, 3 * Math.min(sx + 1, sw - sx, sy + 1, sh - sy));
+    }
+  }
+  return dest;
+}
+
+async function refineSweep(frames, report, pause) {
   const { width, height, sampleWidth, sampleHeight } = frames[0];
-  const positions = frames.map(({ position: [x, y] }) => [x * width / sampleWidth, y * height / sampleHeight]);
-  const minX = Math.min(...positions.map(p => p[0])), minY = Math.min(...positions.map(p => p[1]));
-  const spanX = Math.max(...positions.map(p => p[0])) - minX + width;
-  const spanY = Math.max(...positions.map(p => p[1])) - minY + height;
-  const scale = Math.min(1, 3600 / Math.max(spanX, spanY), Math.sqrt(3600000 / (spanX * spanY)));
+  const scale = Math.min(1, 440 / Math.max(width, height));
+  const size = { width: Math.ceil(width * scale), height: Math.ceil(height * scale) };
+  const ordered = frames.map(frame => ({
+    frame,
+    pos: [frame.position[0] * width * scale / sampleWidth, frame.position[1] * height * scale / sampleHeight],
+    pyramid: trackingPyramid(projectSweepFrame(frame, size.width, size.height, scale)),
+  })).sort((a, b) => a.pos[0] - b.pos[0]);
+  const center = Math.floor(ordered.length / 2);
+  const known = new Map([[center, identity]]);
+  for (const direction of [-1, 1]) {
+    for (let i = center + direction; i >= 0 && i < ordered.length; i += direction) {
+      const j = i - direction;
+      const guess = ordered[i].pos.map((v, k) => v - ordered[j].pos[k]);
+      const local = fitSweepPair(ordered[j].pyramid, ordered[i].pyramid, guess);
+      known.set(i, multiply(known.get(j), local));
+      report("refine", known.size - 1, ordered.length - 1);
+      if (pause) await pause();
+    }
+  }
+  return { scale, size, layers: [...known].map(([i, pose]) => ({ image: ordered[i].frame, pose })) };
+}
+
+async function finishCameraSweep(frames, report, pause) {
+  const { scale: registration, size, layers } = await refineSweep(frames, report, pause);
+  // 用各帧旋转角的中位数来摆正输出，减小某一帧略倾造成的边缘裁剪。
+  const angle = medianSweep(layers.map(({ pose }) => Math.atan2(pose[3], pose[0])));
+  const a = Math.cos(angle), b = Math.sin(angle);
+  const level = [a, b, 0, -b, a, 0, 0, 0, 1];
+  for (const layer of layers) layer.pose = multiply(level, layer.pose);
+  const [minX, minY, maxX, maxY] = extent(layers.flatMap(({ pose }) => corners(pose, size)));
+  const spanX = maxX - minX, spanY = maxY - minY;
+  const scale = Math.min(1 / registration, 3600 / Math.max(spanX, spanY), Math.sqrt(3600000 / (spanX * spanY)));
   const w = Math.ceil(spanX * scale), h = Math.ceil(spanY * scale);
   const output = new Uint8ClampedArray(w * h * 4), coverage = new Uint8Array(w * h);
-  for (const [i, frame] of frames.entries()) {
-    const [x, y] = positions[i];
-    const layer = projectSweepFrame(frame, w, h, scale, (x - minX) * scale, (y - minY) * scale, true);
-    mergeLayer(output, coverage, layer.data, w, h, i > 0);
-    report("blend", i + 1, frames.length);
+  for (const [i, { image, pose }] of layers.entries()) {
+    const pixels = projectRegisteredSweep(image, w, h, scale, minX, minY, pose, registration, size);
+    mergeLayer(output, coverage, pixels, w, h, i > 0);
+    report("blend", i + 1, layers.length);
     if (pause) await pause();
   }
   return cropBorders(output, coverage, w, h);
