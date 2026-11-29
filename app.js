@@ -9,7 +9,34 @@ let thumbnails = Promise.resolve();
 function message(text, error = false) {
   $("status").textContent = text;
   $("status").dataset.error = error;
+  if (!error) {
+    $("error-details").hidden = true;
+    $("error-details").open = false;
+    $("error-log").value = "";
+  }
 }
+
+function showError(text, stage, error) {
+  message(text, true);
+  const reason = String(error?.message || error || "浏览器未提供更多信息")
+    .replace(/(?:blob:)?(?:https?|file):\/\/[^\s)]+/gi, "[地址已省略]")
+    .slice(0, 600);
+  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}`;
+  $("copy-status").textContent = "";
+  $("error-details").hidden = false;
+}
+
+$("copy-error").addEventListener("click", async () => {
+  const log = $("error-log");
+  try {
+    await navigator.clipboard.writeText(log.value);
+    $("copy-status").textContent = "已复制";
+  } catch {
+    log.focus();
+    log.select();
+    $("copy-status").textContent = "已选中，请手动复制";
+  }
+});
 
 function controls() {
   $("stitch").disabled = busy || photos.length < 2;
@@ -134,9 +161,12 @@ $("open-camera").addEventListener("click", async () => {
     $("camera-panel").hidden = false;
     await $("video").play();
     message("");
-  } catch {
+  } catch (error) {
     closeCamera();
-    message("无法打开后摄。请在 Safari 允许相机权限，或从相册选图。", true);
+    const text = error.name === "NotAllowedError"
+      ? "相机权限被拒绝。请在 Safari 允许相机权限，或从相册选图。"
+      : "无法打开后摄。你可以先从相册选图。";
+    showError(text, "打开相机", error);
   } finally { controls(); }
 });
 
@@ -161,33 +191,40 @@ $("take").addEventListener("click", async () => {
   const video = $("video");
   if (!video.videoWidth || video.readyState < 2) return;
   $("take").disabled = true;
-  draw(video, video.videoWidth, video.videoHeight);
   try {
+    draw(video, video.videoWidth, video.videoHeight);
     const blob = await jpg(canvas);
     addPhotos([new File([blob], `拍摄-${photos.length + 1}.jpg`, { type: blob.type })]);
     if (photos.length < limit) message(`已拍 ${photos.length} 张。转动一点再拍下一张。`);
-  } catch { message("这张照片没能保存，请再拍一次。", true); }
+  } catch (error) { showError("这张照片没能保存，请再拍一次。", "从取景画面拍照", error); }
   finally { controls(); }
 });
 
 function runWorker(images) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker("worker.js");
-    worker.onerror = () => {
+    const worker = new Worker("worker.js?v=2");
+    let stage = "加载拼接模块";
+    worker.onerror = event => {
       worker.terminate();
-      reject(new Error("拼接模块加载失败，请刷新页面后重试。"));
+      const error = new Error(event.message || "浏览器未提供拼接模块的错误信息。");
+      reject(Object.assign(error, { stage, hint: "拼接模块执行失败，请刷新页面后重试。" }));
     };
     worker.onmessage = ({ data }) => {
       if (data.result || data.error) {
         worker.terminate();
-        if (data.error) reject(new Error(data.error));
+        if (data.error) {
+          const error = new Error(data.error.message);
+          reject(Object.assign(error, { name: data.error.name, stage }));
+        }
         else resolve(data.result);
       } else {
         if (data.stage === "retry") {
+          stage = "补找未对齐照片的特征";
           message("正在补找未对齐照片的特征…");
           return;
         }
         const label = { detect: "提取特征", match: "对齐照片", blend: "融合全景" }[data.stage];
+        stage = label;
         const start = { detect: 12, match: 35, blend: 75 }[data.stage];
         const span = { detect: 23, match: 40, blend: 24 }[data.stage];
         $("progress").value = start + span * data.done / data.total;
@@ -206,22 +243,33 @@ $("stitch").addEventListener("click", async () => {
   const progress = $("progress");
   progress.value = 0;
   progress.hidden = false;
+  let stage = "读取照片";
   try {
+    message("准备读取照片…");
     await thumbnails;
     const images = [];
     for (const { file, url } of photos) {
-      message(`读取照片 ${images.length + 1}/${photos.length}`);
+      stage = `读取第 ${images.length + 1}/${photos.length} 张照片`;
+      message(stage);
       const image = new Image();
       image.src = url;
       try { await image.decode(); }
-      catch { throw new Error(`无法读取「${file.name}」。HEIC 请用 iOS 17 或更新版本的 Safari 打开。`); }
+      catch (error) {
+        const heic = /\.(heic|heif)$/i.test(file.name) || /^image\/hei[cf]$/i.test(file.type);
+        const hint = heic
+          ? `第 ${images.length + 1} 张 HEIC 照片无法读取。请用更新版本的 Safari 打开，或试试 JPG。`
+          : `第 ${images.length + 1} 张照片无法读取。请重新选择这张图，或试试 JPG。`;
+        throw Object.assign(error, { hint });
+      }
       draw(image, image.naturalWidth, image.naturalHeight);
       images.push(context.getImageData(0, 0, canvas.width, canvas.height));
       image.removeAttribute("src");
       progress.value = 12 * images.length / photos.length;
     }
     message("正在启动拼接模块…");
+    stage = "启动拼接";
     const { width, height, data, used } = await runWorker(images);
+    stage = "导出 JPG";
     canvas.width = width;
     canvas.height = height;
     // JPG 用深色填充透视变换留下的空白区域。
@@ -243,7 +291,9 @@ $("stitch").addEventListener("click", async () => {
     $("result-title").focus();
     message("");
   } catch (error) {
-    message(error.message || "拼接失败。请减少图片数量，或换一组重叠更多的照片。", true);
+    const hint = error.hint || (error.message?.startsWith("找不到能对齐的照片")
+      ? error.message : "拼接失败。请展开错误详情查看原因。");
+    showError(hint, stage, error);
   } finally {
     canvas.width = canvas.height = 1;
     busy = false;

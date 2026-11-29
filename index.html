@@ -7,8 +7,8 @@
   <meta name="description" content="用 iPhone 拍照或选图，在 Safari 本地拼接全景。">
   <title>手机全景拼接</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="style.css?v=2">
+  <script src="app.js?v=2" defer></script>
 </head>
 <body>
   <main>
@@ -50,6 +50,12 @@
         </div>
         <progress id="progress" hidden max="100"></progress>
         <p class="status" id="status" role="status" aria-live="polite"></p>
+        <details id="error-details" hidden>
+          <summary>查看错误详情</summary>
+          <textarea id="error-log" aria-label="错误详情" readonly rows="4" spellcheck="false"></textarea>
+          <button type="button" class="plain" id="copy-error">复制错误详情</button>
+          <span id="copy-status" role="status"></span>
+        </details>
       </section>
 
       <aside class="guide" aria-label="拍摄建议">

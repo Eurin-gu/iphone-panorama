@@ -9,6 +9,6 @@ self.onmessage = async ({ data: images }) => {
     });
     self.postMessage({ result }, [result.data.buffer]);
   } catch (error) {
-    self.postMessage({ error: error instanceof Error ? error.message : String(error) });
+    self.postMessage({ error: { name: error?.name || "Error", message: error?.message || String(error) } });
   }
 };
