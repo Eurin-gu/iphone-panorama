@@ -2,7 +2,7 @@ const sweepLimit = 12;
 let currentSweep;
 
 function sweepWorker(onProgress) {
-  const worker = new Worker("./sweep-worker.js?v=9");
+  const worker = new Worker("./sweep-worker.js?v=10");
   let pending;
   function answer(error, data) {
     if (!pending) return;
@@ -151,7 +151,7 @@ function scheduleSweep(session) {
   const onFrame = async now => {
     session.callback = undefined;
     if (session !== currentSweep) return;
-    if (video.readyState < 2 || (!session.finish && now - session.last < 75)) {
+    if (video.readyState < 2 || (!session.finish && now - session.last < 60)) {
       scheduleSweep(session);
       return;
     }

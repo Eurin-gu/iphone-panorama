@@ -37,13 +37,7 @@ function gradients(gray, mask, width, height) {
   return { x, y, mask, width, height };
 }
 
-function trackingPyramid({ width, height, data }) {
-  const gray = new Uint8Array(width * height), mask = new Uint8Array(gray.length);
-  for (let i = 0; i < gray.length; i++) {
-    const p = i * 4;
-    gray[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8;
-    mask[i] = data[p + 3];
-  }
+function downsampleTracking({ width, height, gray, mask }) {
   const w = width >> 1, h = height >> 1;
   const small = new Uint8Array(w * h), visible = new Uint8Array(small.length);
   for (let y = 0; y < h; y++) {
@@ -53,7 +47,30 @@ function trackingPyramid({ width, height, data }) {
       visible[q] = mask[p] && mask[p + 1] && mask[p + width] && mask[p + width + 1];
     }
   }
-  return { full: gradients(gray, mask, width, height), half: gradients(small, visible, w, h) };
+  return { gray: small, mask: visible, width: w, height: h };
+}
+
+function trackingPyramid({ width, height, data }) {
+  const gray = new Uint8Array(width * height), mask = new Uint8Array(gray.length);
+  for (let i = 0; i < gray.length; i++) {
+    const p = i * 4;
+    gray[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8;
+    mask[i] = data[p + 3];
+  }
+  const half = downsampleTracking({ width, height, gray, mask });
+  return {
+    full: gradients(gray, mask, width, height),
+    half: gradients(half.gray, half.mask, half.width, half.height),
+    small: half,
+  };
+}
+
+function quarterTracking(pyramid) {
+  if (!pyramid.quarter) {
+    const { gray, mask, width, height } = downsampleTracking(pyramid.small);
+    pyramid.quarter = gradients(gray, mask, width, height);
+  }
+  return pyramid.quarter;
 }
 
 function visiblePatch(plane, x, y, size) {
@@ -132,17 +149,24 @@ function medianSweep(values) {
   return values[Math.floor(values.length / 2)];
 }
 
-function matchSweepPatches(reference, next, points, prediction, refine = false) {
+function matchSweepPatches(reference, next, points, prediction, refine = false, recover = false) {
   const matches = [];
+  const lowReference = recover && quarterTracking(reference), lowNext = recover && quarterTracking(next);
   for (const { x, y, strength } of points) {
+    let bx = Math.round((x - prediction[0]) / 2), by = Math.round((y - prediction[1]) / 2);
+    if (recover) {
+      const rough = searchPatch(lowReference, lowNext, x >> 2, y >> 2, Math.round(bx / 2), Math.round(by / 2), 14, 7, 2);
+      if (!rough) continue;
+      bx = rough.x * 2 + ((x >> 1) & 1);
+      by = rough.y * 2 + ((y >> 1) & 1);
+    }
     const coarse = searchPatch(reference.half, next.half, x >> 1, y >> 1,
-      Math.round((x - prediction[0]) / 2), Math.round((y - prediction[1]) / 2),
-      refine ? 10 : 7, refine ? 7 : 4, 3);
+      bx, by, recover ? 3 : refine ? 10 : 7, recover ? 3 : refine ? 7 : 4, 3);
     if (!coarse) continue;
     const fine = searchPatch(reference.full, next.full, x, y,
       coarse.x * 2 + (x & 1), coarse.y * 2 + (y & 1), 2, 2, 4);
     if (!fine || fine.error > Math.max(13, 0.65 * strength)) continue;
-    if (refine) {
+    if (refine || recover) {
       const back = searchPatch(next.full, reference.full, fine.x, fine.y, x, y, 3, 3, 4);
       if (!back || Math.hypot(back.x - x, back.y - y) > 1.5) continue;
     }
@@ -154,31 +178,45 @@ function matchSweepPatches(reference, next, points, prediction, refine = false) 
   return matches;
 }
 
-function estimateSweep(reference, next, points, prediction) {
-  const matches = matchSweepPatches(reference, next, points, prediction);
+function estimateSweep(reference, next, points, prediction, recover = false) {
+  const matches = matchSweepPatches(reference, next, points, prediction, false, recover);
   if (matches.length < 8) return null;
   const dx = medianSweep(matches.map(p => p.dx)), dy = medianSweep(matches.map(p => p.dy));
-  const inliers = matches.filter(p => Math.hypot(p.dx - dx, p.dy - dy) <= 3.5);
-  if (inliers.length < 7 || inliers.length < matches.length * 0.56 ||
-      Math.max(...inliers.map(p => p.y)) - Math.min(...inliers.map(p => p.y)) < 0.24 * next.full.height) return null;
+  let inliers = matches.filter(p => Math.hypot(p.dx - dx, p.dy - dy) <= 3.5);
+  if (recover) {
+    for (const point of matches) {
+      const nearby = matches.filter(p => Math.hypot(p.dx - point.dx, p.dy - point.dy) <= 3.5);
+      if (nearby.length > inliers.length) inliers = nearby;
+    }
+  }
+  const agreement = inliers.length / matches.length;
+  if (inliers.length < 7 || agreement < 0.56) return null;
+  const [left, top, right, bottom] = extent(inliers.map(p => [p.x, p.y]));
+  // 画面上半部全是天空时，下方横向分散的一组匹配也能定位。
+  const spread = bottom - top >= 0.24 * next.full.height ||
+    (recover && right - left >= 0.36 * next.full.width && inliers.length >= 8 && agreement >= 0.65);
+  if (!spread) return null;
   return { dx: medianSweep(inliers.map(p => p.dx)), dy: medianSweep(inliers.map(p => p.dy)),
-    agreement: inliers.length / matches.length };
+    agreement };
 }
 
 class CameraSweep {
   constructor() {
     this.base = [0, 0];
     this.extremes = [0, 0];
-    this.motion = [0, 0];
+    this.position = [0, 0];
+    this.velocity = [0, 0];
+    this.misses = 0;
   }
 
   moveReference(pyramid, position) {
-    const points = sweepPoints(pyramid.full);
-    if (points.length < (this.reference ? 10 : 12)) return false;
+    const sparse = sweepPoints(pyramid.full);
+    const points = sparse.length >= 12 ? sparse : sweepPoints(pyramid.full, 10, 7);
+    if (points.length < 8) return false;
     this.reference = pyramid;
     this.points = points;
     this.base = position;
-    this.motion = [0, 0];
+    this.recoveryPoints = null;
     return true;
   }
 
@@ -189,12 +227,22 @@ class CameraSweep {
       if (!this.moveReference(pyramid, [0, 0])) return { hint: "对准有清晰纹理的地方，稍等片刻" };
       return { keep: true, position: this.base, preview, hint: "慢慢向左或向右转动手机" };
     }
-    const motion = estimateSweep(this.reference, pyramid, this.points, this.motion);
-    if (!motion || Math.abs(motion.dx) > 0.48 * image.width || Math.abs(motion.dy) > 0.25 * image.height) {
-      return { hint: "跟踪中断，慢慢移回刚才的位置" };
+    const elapsed = this.misses + 1;
+    const prediction = this.position.map((v, i) => v - this.base[i] + this.velocity[i] * Math.min(3, elapsed));
+    const valid = motion => motion && Math.abs(motion.dx) <= 0.48 * image.width && Math.abs(motion.dy) <= 0.25 * image.height;
+    let motion = estimateSweep(this.reference, pyramid, this.points, prediction);
+    if (!valid(motion)) {
+      this.recoveryPoints ??= sweepPoints(this.reference.full, 10, 7);
+      motion = estimateSweep(this.reference, pyramid, this.recoveryPoints, prediction, true);
+    }
+    if (!valid(motion)) {
+      this.misses++;
+      return { hint: this.misses < 3 ? "正在重新对齐，请稍微放慢" : "跟踪中断，慢慢转回刚才的画面" };
     }
     const position = [this.base[0] + motion.dx, this.base[1] + motion.dy];
-    this.motion = [motion.dx, motion.dy];
+    this.velocity = position.map((v, i) => (v - this.position[i]) / elapsed);
+    this.position = position;
+    this.misses = 0;
     const distance = Math.max(this.extremes[0] - position[0], position[0] - this.extremes[1]);
     const keep = distance >= (finish ? 0.08 : 0.24) * image.width;
     // 跟踪参照比保存全景帧更新得更勤，避免近景和背景的局部变化积累太多。

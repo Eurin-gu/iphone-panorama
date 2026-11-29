@@ -33,7 +33,7 @@ function showError(text, stage, error) {
   const reason = String(error?.message || error || "浏览器未提供更多信息")
     .replace(/(?:blob:)?(?:https?|file):\/\/[^\s)]+/gi, "[地址已省略]")
     .slice(0, 600);
-  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}\n网页版本：9`;
+  $("error-log").value = `步骤：${error?.stage || stage}\n已选照片：${photos.length} 张\n错误：${error?.name || "Error"} · ${reason}\n网页版本：10`;
   $("copy-status").textContent = "";
   $("error-details").hidden = false;
 }
@@ -251,7 +251,7 @@ function reportStage(phase, done, total) {
 function runWorker(images) {
   return new Promise((resolve, reject) => {
     let worker, stage = "打开后台拼接", submitted = false;
-    try { worker = new Worker("./worker.js?v=9"); }
+    try { worker = new Worker("./worker.js?v=10"); }
     catch (error) {
       reject(Object.assign(new Error(`worker.js：${error.message}`), { stage, startup: true }));
       return;
@@ -310,7 +310,7 @@ async function loadCompatibleEngine(report) {
   if (!compatibleEngine) {
     const { engine } = await loadPanoramaEngine(async () => {
       await loadScript("./vendor/opencv.js?v=3");
-      if (!globalThis.stitchPanorama) await loadScript("./stitch.js?v=9");
+      if (!globalThis.stitchPanorama) await loadScript("./stitch.js?v=10");
     }, report);
     compatibleEngine = engine;
   }
